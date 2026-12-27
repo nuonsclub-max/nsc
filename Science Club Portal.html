@@ -38,6 +38,13 @@ textarea{min-height:96px;resize:vertical}
 .opts{display:flex;flex-wrap:wrap;gap:8px}
 .opts label{font-weight:500;margin:0;border:1px solid var(--line);border-radius:20px;padding:6px 14px;cursor:pointer;display:flex;gap:8px;align-items:center}
 .opts label:has(:checked){background:var(--cyanbg);border-color:var(--teal)}
+.email-consent{display:grid;gap:10px;border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 18px}
+.email-consent legend{font-size:16px;font-weight:700}
+.email-consent p{margin:0}
+.email-consent .choice{display:flex;align-items:flex-start;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;background:#fff;cursor:pointer}
+.email-consent .choice input{margin-top:4px;flex:0 0 auto}
+.email-consent .choice-copy{display:grid;gap:4px}
+.email-consent .choice-copy span{font-weight:400}
 input[type=radio],input[type=checkbox]{accent-color:var(--teal)}
 button{font:600 15px var(--body);background:var(--teal);color:#fff;border:2px solid var(--teal);border-radius:8px;padding:10px 20px;cursor:pointer}
 button.alt{background:#fff;color:var(--teal)}button:disabled{opacity:.6;cursor:default}
@@ -303,9 +310,39 @@ coordinator:{title:"Coordinator application",pages:[
   ["Commitment and responsibility",[["hours","How many hours per week can you dedicate to the club?","number"],["meetings","Are you willing to attend coordinator meetings?","radio",YN],["manage","Are you willing to manage projects and deadlines?","radio",YN],["term","Can you commit to the position for an agreed term?","radio",YN]]]]}]}};
 
 const STATUSES=["Received","Under review","Interview","Accepted","Not accepted"];
-let db=null,uid=null,admin=false,ready=false,last=null,revealObserver=null,supabaseAuth=null;
-const SUPABASE_URL="https://muedecrgdmmeyeyfxytm.supabase.co";
-const SUPABASE_ANON_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im11ZWRlY3JnZG1tZXlleWZ4eXRtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc2OTQzOTQsImV4cCI6MjExMzI3MDM5NH0.1XNETLvAOL3PJqy1LNXZo1nw5Jlg6QC1FEnIU0YJOv0";
+let db=null,uid=null,authUser=null,admin=false,ready=false,last=null,revealObserver=null,supabaseAuth=null,emailVerified=false;
+const usesGoogleProvider=user=>user?.app_metadata?.provider==="google"||(user?.app_metadata?.providers||[]).includes("google");
+const isEmailVerified=user=>!!(user&&(user.email_confirmed_at||user.confirmed_at||usesGoogleProvider(user)));
+const needsAccountSetup=user=>!!(usesGoogleProvider(user)&&!user.user_metadata?.portal_onboarding_complete);
+const isValidClubPassword=password=>password.length>=8&&/[0-9]/.test(password)&&/[^A-Za-z0-9\s]/.test(password);
+const PENDING_APPLICATION_KEY="nuon.pendingApplication";
+function pendingApplication(){
+ try{const value=localStorage.getItem(PENDING_APPLICATION_KEY);return value==="member"||value==="coordinator"?value:null}
+ catch(error){console.error("Could not read the pending application",error);return null}
+}
+function restorePendingApplication(user){
+ const route=pendingApplication();
+ if(!route||!user||!usesGoogleProvider(user))return;
+ try{localStorage.removeItem(PENDING_APPLICATION_KEY)}
+ catch(error){console.error("Could not clear the pending application",error)}
+ const target=location.pathname+location.search+"#"+route;
+ if(location.pathname+location.search+location.hash!==target)history.replaceState(null,"",target);
+}
+function readOAuthReturnError(){
+ const query=new URLSearchParams(location.search),fragment=new URLSearchParams(location.hash.slice(1));
+ const error=query.get("error")||fragment.get("error");
+ if(!error)return"";
+ const route=pendingApplication();
+ for(const params of [query,fragment])for(const key of ["error","error_code","error_description","sb"])params.delete(key);
+ const search=query.toString(),hash=route||"";
+ history.replaceState(null,"",(location.pathname+(search?"?"+search:""))+(hash?"#"+hash:""));
+ return error==="server_error"
+  ?"Google returned you here, but sign-in could not finish because Supabase could not complete its connection to Google. No account setup was completed. Please contact the club administrator to check the Google OAuth client settings."
+  :"Google sign-in could not be completed. Please try again.";
+}
+const authReturnError=readOAuthReturnError();
+const SUPABASE_URL="https://uekwcjzfuavbhgevvjmn.supabase.co";
+const SUPABASE_ANON_KEY="sb_publishable_v8_IfY0N1rRsndGLok-hhQ_xYitB3op";
 function makeSupabaseAdapter(client){
  return {
   doc(path){
@@ -408,8 +445,16 @@ const $=id=>document.getElementById(id),main=$("main");
 function el(tag,props,...kids){const n=document.createElement(tag);for(const[k,v]of Object.entries(props||{})){if(k.startsWith("on"))n[k]=v;else if(k in n&&k!=="list")n[k]=v;else n.setAttribute(k,v)}n.append(...kids.filter(x=>x!=null&&x!==false));return n}
 const card=(...k)=>el("section",{className:"card"},...k);
 const fields=f=>FORMS[f].pages.flatMap(p=>p.sections.flatMap(s=>s[1]));
-const answersText=(f,a)=>FORMS[f].title+"\n\n"+fields(f).map(([k,l])=>l+"\n"+([].concat(a[k]||"—").join(", "))).join("\n\n");
-const answerList=(f,a)=>el("dl",{},...fields(f).flatMap(([k,l])=>[el("dt",{textContent:l}),el("dd",{textContent:[].concat(a[k]||"—").join(", ")})]));
+const emailPreferenceText=a=>a.email_updates_opt_in===true?"Application messages + optional club updates":a.email_updates_opt_in===false?"Application messages only":"Not recorded";
+const emailPreferenceChoice=(f,a)=>el("fieldset",{className:"email-consent"},
+ el("legend",{textContent:"Choose how NUØN may email you"}),
+ el("p",{textContent:"Google shares your email address and basic profile details with Supabase Auth to verify your sign-in. NUØN uses your verified email and application answers to create your club account and process this application. We never receive your Google password. Application status messages are separate from optional club updates."}),
+ ...[[false,"Application only (required)","Use your email for account setup, application review, and necessary messages about this application."],[true,"Application + optional club emails","Also receive occasional club news, science news, science fairs, holiday events and activity updates. This is optional and does not affect your application."]].map(([updates,title,description])=>el("label",{className:"choice"},el("input",{type:"radio",name:"email-updates-"+f,value:updates?"optional":"application",required:true,checked:a.email_updates_opt_in===updates,onchange:()=>{a.email_updates_opt_in=updates;a.email_updates_consent_at=new Date().toISOString();keep()}}),el("span",{className:"choice-copy"},el("strong",{textContent:title}),el("span",{textContent:description})))),
+ el("p",{}, "You can stop optional emails at any time by contacting ",el("a",{href:"mailto:nuon.sclub@gmail.com",textContent:"nuon.sclub@gmail.com"}),"."),
+ el("p",{},el("a",{href:"#privacy",textContent:"Read our Privacy Policy"}))
+);
+const answersText=(f,a)=>FORMS[f].title+"\n\n"+fields(f).map(([k,l])=>l+"\n"+([].concat(a[k]||"—").join(", "))).join("\n\n")+"\n\nEmail preference\n"+emailPreferenceText(a);
+const answerList=(f,a)=>el("dl",{},...fields(f).flatMap(([k,l])=>[el("dt",{textContent:l}),el("dd",{textContent:[].concat(a[k]||"—").join(", ")})]),el("dt",{textContent:"Email preference"}),el("dd",{textContent:emailPreferenceText(a)}));
 const clubEmail="nuon.sclub@gmail.com";
 const formspreeEndpoint="https://formspree.io/f/mrpkaddz";
 const mailLink=(to,subject,body)=>"mailto:"+encodeURI(to)+"?subject="+encodeURIComponent(subject)+"&body="+encodeURIComponent(body);
@@ -469,37 +514,72 @@ function join(){
  return[el("span",{className:"eyebrow",textContent:"Choose your path"}),el("h2",{textContent:"How would you like to join?"}),el("p",{textContent:"Choose the role that feels right for you. Each has its own application."}),choices,el("div",{className:"cta",style:"justify-content:center;margin-top:24px"},statusLink)]
 }
 
+function accountSetup(f){
+ const user=authUser;
+ const username=el("input",{type:"text",required:true,minLength:3,maxLength:32,autocomplete:"username",value:user?.user_metadata?.username||"",placeholder:"Choose a username"});
+ const password=el("input",{type:"password",required:true,minLength:8,autocomplete:"new-password",placeholder:"Create a NUØN password"});
+ const confirmPassword=el("input",{type:"password",required:true,minLength:8,autocomplete:"new-password",placeholder:"Confirm NUØN password"});
+ const message=el("p",{role:"status"});
+ const save=el("button",{type:"button",textContent:"Next"});
+ save.onclick=async()=>{
+  const name=username.value.trim();
+  if(name.length<3||name.length>32){message.textContent="Choose a username between 3 and 32 characters.";return}
+  if(!isValidClubPassword(password.value)){message.textContent="Use at least 8 characters, including at least one number and one special character.";return}
+  if(password.value!==confirmPassword.value){message.textContent="The two passwords do not match.";return}
+  save.disabled=true;
+  const{data,error}=await supabaseAuth.auth.updateUser({password:password.value,data:{username:name,portal_onboarding_complete:true,application_role:f}});
+  if(error){message.textContent="Account setup could not be saved: "+error.message;save.disabled=false;return}
+  if(!data.user){message.textContent="Account setup returned no user. Please sign in again.";save.disabled=false;return}
+  authUser=data.user;uid=data.user.id;emailVerified=isEmailVerified(data.user);
+  admin=data.user.email?.toLowerCase()==="nuon.sclub@gmail.com";
+  if(!emailVerified){message.textContent="Google email verification was not confirmed. Please sign in with Google again.";save.disabled=false;return}
+  drafts[f].email=data.user.email||drafts[f].email||"";
+  keep();
+  render(true);
+ };
+ return[el("p",{className:"eyebrow",textContent:"Step 2 of 3 · Create your account"}),card(el("h3",{textContent:"Google verified your email"}),el("p",{textContent:"Choose a username and a separate password for your Science Club account. Never enter your Google password here."}),el("div",{className:"f"},el("label",{textContent:"Username"}),username),el("div",{className:"f"},el("label",{textContent:"Create your Science Club password"}),password),el("p",{textContent:"Use at least 8 characters, including at least one number and one special character."}),el("div",{className:"f"},el("label",{textContent:"Confirm password"}),confirmPassword),save,message)]
+}
+
 function form(f){
  const F=FORMS[f],i=step[f],pg=F.pages[i],a=drafts[f],end=i===F.pages.length-1,err=el("p",{className:"err",role:"alert"});
- if(!uid||!supabaseAuth){
+ if(uid&&supabaseAuth&&usesGoogleProvider(authUser)&&a.email&&authUser.email?.toLowerCase()!==a.email.trim().toLowerCase()){
+  const mismatch=card(el("h3",{textContent:"Google account does not match"}),el("p",{textContent:"You entered "+a.email+" but Google returned "+(authUser.email||"a different account")+". Sign out, then continue with the Google account that matches the email you entered."}));
+  const signOut=el("button",{type:"button",textContent:"Sign out and try again"});
+  const message=el("p",{role:"status"});
+  signOut.onclick=async()=>{signOut.disabled=true;const{error}=await supabaseAuth.auth.signOut();if(error){message.textContent="Could not sign out: "+error.message;signOut.disabled=false}};
+  mismatch.append(signOut,message);
+  return[el("h2",{textContent:F.title}),mismatch];
+ }
+ if(uid&&supabaseAuth&&emailVerified&&needsAccountSetup(authUser)){
+  return[el("h2",{textContent:F.title}),...accountSetup(f)];
+ }
+ if(!uid||!supabaseAuth||!emailVerified||!usesGoogleProvider(authUser)){
   const email=el("input",{type:"email",required:true,value:a.email||"",placeholder:"name@example.com"});
-  const password=el("input",{type:"password",required:true,minLength:8,placeholder:"Create a password"});
-  const msg=el("p",{role:"status"});
+  const msg=el("p",{role:"status",textContent:authReturnError||(!ready?"Loading sign-in…":!supabaseAuth?"Sign-in could not load. Check your connection and reload the page":"")});
   email.oninput=()=>{a.email=email.value;keep()};
-  const verify=el("button",{type:"button",textContent:"Verify email"});
-  const signIn=el("button",{type:"button",className:"alt",textContent:"Sign in"});
-  verify.onclick=async()=>{
-   if(!email.value.trim()||password.value.length<8){msg.textContent="Enter a valid email and a password of at least 8 characters.";return}
-   verify.disabled=true;
-   const{error}=await supabaseAuth.auth.signUp({
-    email:email.value.trim(),
-    password:password.value,
-    options:{data:{application_role:f},emailRedirectTo:location.protocol==="file:"?undefined:location.origin+location.pathname+"#"+f}
-   });
-   msg.textContent=error?"Verification could not be started: "+error.message:"Check "+email.value.trim()+" for a verification link.";
-   verify.disabled=false;
+  const consent=emailPreferenceChoice(f,a);
+  const google=el("button",{type:"button",textContent:"Continue with Google",disabled:!ready||!supabaseAuth});
+  google.onclick=async()=>{
+   if(!ready||!supabaseAuth){msg.textContent=ready?"Sign-in could not load. Check your connection and reload the page.":"Please wait for sign-in to finish loading.";return}
+   const enteredEmail=email.value.trim();
+   if(!email.checkValidity()){msg.textContent="Enter a valid email address.";return}
+   if(typeof a.email_updates_opt_in!=="boolean"){msg.textContent="Choose one email option before continuing.";return}
+   try{localStorage.setItem(PENDING_APPLICATION_KEY,f)}
+   catch(error){msg.textContent="Your application step could not be saved in this browser. Enable browser storage and try again.";return}
+   google.disabled=true;
+   a.email=enteredEmail;keep();
+   const redirect=location.protocol==="file:"?undefined:location.origin+location.pathname;
+   try{
+    const{error}=await supabaseAuth.auth.signInWithOAuth({provider:"google",options:{redirectTo:redirect}});
+    if(error)throw error;
+   }catch(error){
+    try{localStorage.removeItem(PENDING_APPLICATION_KEY)}catch(storageError){console.error("Could not clear the pending application",storageError)}
+    msg.textContent="Google sign-in failed: "+(error instanceof Error?error.message:String(error));
+    google.disabled=false;
+   }
   };
-  signIn.onclick=async()=>{
-   if(!email.value.trim()||password.value.length<8){msg.textContent="Enter a valid email and a password of at least 8 characters.";return}
-   signIn.disabled=true;
-   const{data,error}=await supabaseAuth.auth.signInWithPassword({email:email.value.trim(),password:password.value});
-   if(error){msg.textContent="Sign-in failed: "+error.message;signIn.disabled=false;return}
-   const role=data.user?.user_metadata?.application_role;
-   if(role&&role!==f){msg.textContent="This account was created for the "+(role==="coordinator"?"coordinator":"member")+" application.";signIn.disabled=false;await supabaseAuth.auth.signOut();return}
-   a.email=email.value.trim();keep();render(true);
-  };
-  const gate=card(el("h3",{textContent:"Verify your email"}),el("p",{textContent:"You need a verified email to submit the "+F.title.toLowerCase()+"."}),el("div",{className:"f"},el("label",{textContent:"Email address"}),email),el("div",{className:"f"},el("label",{textContent:"Password"}),password),el("div",{className:"row"},verify,signIn),msg);
-  return[el("h2",{textContent:F.title}),gate];
+  const gate=card(el("h3",{textContent:"Verify your email"}),el("p",{textContent:"Enter your Gmail and continue to Google to verify it. After Google sends you back, create your Science Club username and password here. This site never asks for your Google password."}),el("div",{className:"f"},el("label",{textContent:"Email address"}),email),consent,google,msg);
+  return[el("p",{className:"eyebrow",textContent:"Step 1 of 3 · Verify your email"}),el("h2",{textContent:F.title}),gate];
  }
  const field=([k,l,type="text",opts,optional])=>{const id=f+"_"+k,req=!optional;
   if(f==="coordinator"&&k==="contact_detail"){
@@ -531,18 +611,20 @@ function form(f){
   Object.assign(c,{id,required:req,value:a[k]||""});c.oninput=()=>{a[k]=c.value;keep()};
   return el("div",{className:"f"},el("label",{htmlFor:id,textContent:l+(optional?" (optional)":"")}),c)};
  const send=el("button",{type:"submit",textContent:end?"Submit application":"Next page"});
- const fm=el("form",{noValidate:false},...pg.sections.flatMap(([t,fs])=>[el("h3",{textContent:t}),...fs.map(field)]),
+ const fm=el("form",{noValidate:false},i===0?emailPreferenceChoice(f,a):null,...pg.sections.flatMap(([t,fs])=>[el("h3",{textContent:t}),...fs.map(field)]),
   end&&el("p",{className:"note"},"By submitting you agree to the ",el("a",{href:"#privacy",textContent:"privacy statement"}),"."),err,
   el("div",{className:"row"},i?el("button",{type:"button",className:"alt",textContent:"Back",onclick:()=>{step[f]--;render(true)}}):el("span"),send));
  fm.onsubmit=async e=>{e.preventDefault();err.textContent="";
+  if(typeof a.email_updates_opt_in!=="boolean"){err.textContent="Choose an email preference before continuing.";return}
   const missing=pg.sections.flatMap(s=>s[1]).find(([k,,t,,opt])=>{
    if(f==="coordinator"&&k==="contact_detail")return a.contact&&!String(a[k]||(a.contact==="Email"?a.email||"":"" )).trim();
    return !opt&&!String(a[k]||"").trim();
   });
   if(missing){err.textContent="Please answer: "+missing[1];return}
-  if(!uid||!supabaseAuth){err.textContent="Please sign in or create a verified account on the Application status page before submitting.";location.hash="status";return}
+  if(!uid||!supabaseAuth||!emailVerified){err.textContent="Please verify your email and sign in before submitting.";location.hash="status";return}
   const userResult=await supabaseAuth.auth.getUser();
   const sessionUser=userResult.data.user;
+  if(!isEmailVerified(sessionUser)){err.textContent="Please verify your email before submitting.";await supabaseAuth.auth.signOut();render(true);return}
   const sessionEmail=sessionUser?.email?.toLowerCase();
   if(sessionEmail&&String(a.email||"").trim().toLowerCase()!==sessionEmail){err.textContent="Use the same verified email address you signed in with.";return}
   const verifiedRole=sessionUser?.user_metadata?.application_role;
@@ -561,7 +643,7 @@ function form(f){
   saved=saved||emailSent;
   last={f,answers,saved,email:!emailSent};if(saved){drafts[f]={};step[f]=0;keep()}location.hash="done"};
  const applicationCard=card(fm);applicationCard.classList.add("application-card");
- return[el("h2",{textContent:F.title}),f==="member"?el("p",{className:"important",textContent:"No prior experience is needed, and it won’t affect your application. Sharing skills or projects is optional. Your honest estimate of the time you can give each week is important so we can plan well."}):null,el("ol",{className:"steps"},...F.pages.map((p,j)=>el("li",{className:j===i?"on":j<i?"past":"",textContent:"Page "+(j+1)+": "+p.tab}))),applicationCard].filter(x=>x!==null&&x!==false)}
+ return[el("p",{className:"eyebrow",textContent:"Step 3 of 3 · Application"}),el("h2",{textContent:F.title}),f==="member"?el("p",{className:"important",textContent:"No prior experience is needed, and it won’t affect your application. Sharing skills or projects is optional. Your honest estimate of the time you can give each week is important so we can plan well."}):null,el("ol",{className:"steps"},...F.pages.map((p,j)=>el("li",{className:j===i?"on":j<i?"past":"",textContent:"Page "+(j+1)+": "+p.tab}))),applicationCard].filter(x=>x!==null&&x!==false)}
 
 function done(){
  if(!last)return[card(el("h2",{textContent:"No application sent yet"}),el("a",{href:"#home",textContent:"Go to the welcome page"}))];
@@ -574,21 +656,68 @@ function done(){
 
 function status(){
  const box=card(el("p",{textContent:ready?"Checking…":"Loading…"}));
- if(ready&&(!db||!uid)){
+ if(ready&&(!db||!uid||!emailVerified)){
   const email=el("input",{type:"email",required:true,placeholder:"Email address"});
-  const password=el("input",{type:"password",required:true,minLength:8,placeholder:"Password"});
-  const msg=el("p",{role:"status"});
-  const signIn=el("button",{textContent:"Sign in"});
-  const signUp=el("button",{type:"button",className:"alt",textContent:"Create account"});
-  signIn.onclick=async()=>{if(!email.value||password.value.length<8)return;signIn.disabled=true;const{error}=await supabaseAuth.auth.signInWithPassword({email:email.value.trim(),password:password.value});msg.textContent=error?"Sign-in failed: "+error.message:"Signed in.";signIn.disabled=false};
-  signUp.onclick=async()=>{if(!email.value||password.value.length<8){msg.textContent="Enter a valid email and a password of at least 8 characters.";return}signUp.disabled=true;const redirect=location.protocol==="file:"?undefined:location.origin+location.pathname+"#status";const{error}=await supabaseAuth.auth.signUp({email:email.value.trim(),password:password.value,options:{emailRedirectTo:redirect}});msg.textContent=error?error.message:"Check "+email.value.trim()+" for a verification email.";signUp.disabled=false};
-  box.replaceChildren(el("h3",{textContent:"Sign in or create a verified account"}),el("p",{textContent:"Use the same email you entered on your application."}),el("div",{className:"f"},el("label",{textContent:"Email"}),email),el("div",{className:"f"},el("label",{textContent:"Password"}),password),el("div",{className:"row"},signIn,signUp),msg);
- }else if(ready&&uid){
+  const password=el("input",{type:"password",required:true,minLength:8,placeholder:"NUØN password"});
+  const msg=el("p",{role:"status",textContent:supabaseAuth?"":"Sign-in could not load. Check your connection and reload the page."});
+  const signIn=el("button",{textContent:"Sign in with password",disabled:!supabaseAuth});
+  const google=el("button",{type:"button",textContent:"Continue with Google",disabled:!supabaseAuth});
+  const reset=el("button",{type:"button",className:"alt",textContent:"Send password reset email",disabled:!supabaseAuth});
+  signIn.onclick=async()=>{
+   if(!supabaseAuth){msg.textContent="Sign-in could not load. Check your connection and reload the page.";return}
+   if(!email.value||password.value.length<8){msg.textContent="Enter your email and existing password.";return}
+   signIn.disabled=true;
+   const{data,error}=await supabaseAuth.auth.signInWithPassword({email:email.value.trim(),password:password.value});
+   if(error){msg.textContent="Sign-in failed: "+error.message;signIn.disabled=false;return}
+   const{data:userData}=await supabaseAuth.auth.getUser();
+   if(!isEmailVerified(userData.user)||!usesGoogleProvider(userData.user)){msg.textContent="Sign in with Google first, then create your password in the application flow.";await supabaseAuth.auth.signOut();signIn.disabled=false;return}
+   msg.textContent="Signed in.";
+   signIn.disabled=false;
+  };
+  google.onclick=async()=>{
+   if(!supabaseAuth){msg.textContent="Sign-in could not load. Check your connection and reload the page.";return}
+   google.disabled=true;
+   const redirect=location.protocol==="file:"?undefined:location.origin+location.pathname+"#status";
+   try{
+    const{error}=await supabaseAuth.auth.signInWithOAuth({provider:"google",options:{redirectTo:redirect}});
+    if(error)throw error;
+   }catch(error){
+    msg.textContent="Google sign-in failed: "+(error instanceof Error?error.message:String(error));
+    google.disabled=false;
+   }
+  };
+  reset.onclick=async()=>{
+   if(!supabaseAuth){msg.textContent="Sign-in could not load. Check your connection and reload the page.";return}
+   if(!email.value.trim()){msg.textContent="Enter the email address for the password reset.";return}
+   reset.disabled=true;
+   const redirect=location.protocol==="file:"?undefined:location.origin+location.pathname+"#status";
+   const{error}=await supabaseAuth.auth.resetPasswordForEmail(email.value.trim(),{redirectTo:redirect});
+   msg.textContent=error?"Password reset could not be started: "+error.message:"Check "+email.value.trim()+" for the password reset link.";
+   reset.disabled=false;
+  };
+  const loginForm=el("div",{hidden:true},el("div",{className:"f"},el("label",{textContent:"Verified email address"}),email),el("div",{className:"f"},el("label",{textContent:"NUØN password (not your Google password)"}),password),el("div",{className:"row"},signIn,reset));
+  const toggleLogin=el("button",{type:"button",className:"alt",textContent:"Already set up? Sign in with NUØN password",onclick:()=>{loginForm.hidden=!loginForm.hidden;toggleLogin.textContent=loginForm.hidden?"Already set up? Sign in with NUØN password":"Hide email sign-in"}});
+  box.replaceChildren(el("h3",{textContent:"Verify your email"}),el("p",{textContent:"Continue to Google to verify your email. This site never asks for or receives your Google password. After setup, sign in with your verified email and NUØN password."}),google,toggleLogin,loginForm,msg);
+ }else if(ready&&uid&&emailVerified){
   const signOut=el("button",{type:"button",className:"alt",textContent:"Sign out",onclick:async()=>{await supabaseAuth.auth.signOut();render(true)}});
+  const newPassword=el("input",{type:"password",required:true,minLength:8,placeholder:"New password"});
+  const confirmPassword=el("input",{type:"password",required:true,minLength:8,placeholder:"Confirm password"});
+  const passwordMsg=el("p",{role:"status"});
+  const setPassword=el("button",{type:"button",textContent:"Create or change password"});
+  setPassword.onclick=async()=>{
+   if(!isValidClubPassword(newPassword.value)){passwordMsg.textContent="Use at least 8 characters, including at least one number and one special character.";return}
+   if(newPassword.value!==confirmPassword.value){passwordMsg.textContent="The two passwords do not match.";return}
+   setPassword.disabled=true;
+   const{error}=await supabaseAuth.auth.updateUser({password:newPassword.value});
+   passwordMsg.textContent=error?"Password could not be saved: "+error.message:"Your password has been created and can now be used to sign in.";
+   if(!error){newPassword.value="";confirmPassword.value=""}
+   setPassword.disabled=false;
+  };
+  const passwordCard=card(el("h3",{textContent:"Account password"}),el("p",{textContent:"Because your email is now verified, you may create or change your own password. Use at least 8 characters, including at least one number and one special character."}),el("div",{className:"f"},el("label",{textContent:"New password"}),newPassword),el("div",{className:"f"},el("label",{textContent:"Confirm password"}),confirmPassword),setPassword,passwordMsg);
   (async()=>{try{const out=[];for(const f in FORMS){const s=await db.doc(f+"/"+uid).get();if(!s.exists)continue;
     const r=await db.doc("status_"+f+"/"+uid).get();
    out.push(el("h3",{textContent:FORMS[f].title}),el("p",{},el("span",{className:"pill",textContent:r.exists?r.data().status:"Received"})," sent "+new Date(s.data().at).toLocaleDateString()))}
-  box.replaceChildren(...(out.length?out:[el("p",{textContent:"You have not sent an application yet."}),el("a",{href:"#home",textContent:"Choose an application"})]),signOut)}catch(x){box.replaceChildren(el("p",{className:"err",textContent:"Your status could not be loaded. Please reload the page."}),signOut)}})();
+  box.replaceChildren(passwordCard,...(out.length?out:[el("p",{textContent:"You have not sent an application yet."}),el("a",{href:"#home",textContent:"Choose an application"})]),signOut)}catch(x){box.replaceChildren(passwordCard,el("p",{className:"err",textContent:"Your status could not be loaded. Please reload the page."}),signOut)}})();
   }
  return[el("h2",{textContent:"Application status"}),box]}
 
@@ -607,15 +736,17 @@ function faq(){
   btn.disabled=false};
  return[el("h2",{textContent:"Questions and help"}),card(el("div",{className:"faq-list"},q("Who can join?","High school students who are curious about science."),q("Do I need experience?","No. Prior experience is not required and will not affect your application. Any skills or projects you want to share are completely optional."),q("How important is weekly availability?","It matters a lot for planning meetings and sharing project work. Please give us an honest idea of how much time you can contribute."),q("What is the difference between a member and a coordinator?","Members take part in activities and projects. Coordinators also help organize them and support the team."),q("How do I know if I was accepted?","Open the Application status page while signed in to the same account you applied with."),q("Can I change my application?","Yes. Submitting the same form again replaces your earlier answers."))),card(fm,mine)]}
 
-const privacy=()=>[card(el("h2",{textContent:"Privacy Policy"}),el("p",{className:"note",textContent:"Effective: December 19, 2026"}),
+const privacy=()=>[card(el("h2",{textContent:"Privacy Policy"}),el("p",{className:"note",textContent:"Updated: December 27, 2026"}),
 el("p",{textContent:"NUØN science club respects your privacy. This policy explains what information we collect through our website, why we collect it, and the choices available to you."}),
 ...[
-["Information We Collect","We collect only general information needed for club applications and communication, such as your name or preferred name, school, grade level, country, email address or selected contact details, availability, interests, and answers to application or help questions. We do not intentionally collect financial information, government identification numbers, passwords, precise location data, or sensitive personal information."],
-["How We Use Information","We use submitted information to review applications, communicate application updates, organize club activities, answer questions, and support safe and fair participation. We do not sell your personal information or use it for advertising."],
-["Access and Sharing","Application information is available only to you and authorized NUØN science club coordinators who manage memberships and communications. We do not share personal information publicly or with other applicants."],
+["Information We Collect","We collect information needed for club applications and communication, including your name or preferred name, school, grade level, country, email address or selected contact details, availability, interests, application or help answers, and your choice about optional club emails. When you use Google sign-in, Google shares your email address and basic profile details with Supabase Auth to verify your account. We do not receive your Google password. If you create a separate Science Club password, Supabase Auth processes it for account sign-in. We do not intentionally collect financial information, government identification numbers, precise location data, or sensitive personal information."],
+["How We Use Information","We use submitted information to create and secure your account, review applications, send necessary application-status messages, organize club activities, answer questions, and support safe and fair participation. Optional club news and event emails are sent only if you choose that option. We do not sell your personal information or use it for advertising."],
+["Google Sign-in and Service Providers","Google and Supabase Auth process information needed to verify your Google sign-in and create your account. Application submissions are sent through Formspree and stored in Supabase so authorized NUØN coordinators can review them. These services are used to operate the application and communication features."],
+["Email Preferences","Application-related messages are necessary to process your application. You can choose application-related messages only, or also opt in to occasional club news, science news, fairs, holiday events, and activity updates. The optional emails are not required to apply and do not affect application decisions. You can withdraw your optional email choice at any time by contacting nuon.sclub@gmail.com."],
+["Access and Sharing","Application information is available to you and authorized NUØN science club coordinators who manage applications, memberships, and communications. We do not share personal information publicly or with other applicants."],
 ["Saved Drafts","Unfinished application answers may be saved in this browser’s local storage so you can continue later. These drafts remain on the device unless you submit or clear them. Please avoid using this feature on a shared or public device."],
 ["Retention","We keep submitted information only for as long as it is reasonably needed for the application, club participation, communication, or recordkeeping. You may request correction or deletion where applicable."],
-["Your Choices","You may choose not to provide optional information. You may ask a club coordinator to correct or delete your submitted information, subject to limited records that must be kept for legitimate club purposes."],
+["Your Choices","You may choose application-related emails only, opt in to optional club emails, or withdraw that optional choice later by contacting a coordinator. You may also ask a club coordinator to correct or delete your submitted information, subject to limited records that must be kept for legitimate club purposes."],
 ["Security","We use reasonable administrative and technical measures to protect submitted information. No internet system is completely secure, so please do not submit sensitive or unnecessary personal information."],
 ["Contact Us","For privacy questions or requests, contact NUØN science club at nuon.sclub@gmail.com."]
 ].flatMap(([h,t])=>[el("h3",{textContent:h}),el("p",{textContent:t})]),
@@ -660,12 +791,15 @@ render();
   db=makeSupabaseAdapter(client);
   supabaseAuth=client;
   const{data}=await client.auth.getSession();
-  uid=data.session?.user?.id||null;
+  authUser=data.session?.user||null;
+  restorePendingApplication(authUser);
+  uid=authUser?.id||null;
+  emailVerified=isEmailVerified(authUser);
   admin=data.session?.user?.email==="nuon.sclub@gmail.com";
-  client.auth.onAuthStateChange((_event,session)=>{uid=session?.user?.id||null;admin=session?.user?.email==="nuon.sclub@gmail.com";render(true)});
+  client.auth.onAuthStateChange((_event,session)=>{authUser=session?.user||null;restorePendingApplication(authUser);uid=authUser?.id||null;emailVerified=isEmailVerified(authUser);admin=authUser?.email?.toLowerCase()==="nuon.sclub@gmail.com";render(true)});
  }
 }catch(e){console.error("Supabase initialization failed",e)}ready=true;
- if(["status","faq","desk"].includes(location.hash.slice(1))||admin)render()})();
+ if(["status","faq","desk","member","coordinator"].includes(location.hash.slice(1))||admin)render()})();
 </script>
 
 </body></html>
